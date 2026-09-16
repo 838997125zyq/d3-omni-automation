@@ -5,14 +5,13 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-# shellcheck disable=SC1091
-source "$SCRIPT_DIR/lib-config.sh"
 TRACKER="$SCRIPT_DIR/audit-tracker.py"
 EXEC_SCRIPT="$SCRIPT_DIR/d3-audit-policy-exec.mjs"
+# shellcheck disable=SC1091
+source "$SCRIPT_DIR/lib-config.sh"
 
-# 统一配置（由 lib-config.sh 从 config.env 加载）
-NOTIFY_GROUP="$D3_NOTIFY_GROUP"
-ROBOT_CODE="$D3_ROBOT_CODE"
+NOTIFY_GROUP="${D3_NOTIFY_GROUP:-REPLACE_WITH_YOUR_GROUP_CONVERSATION_ID}"
+ROBOT_CODE="${D3_ROBOT_CODE:-REPLACE_WITH_YOUR_ROBOT_CODE}"
 
 DRY_RUN=0
 

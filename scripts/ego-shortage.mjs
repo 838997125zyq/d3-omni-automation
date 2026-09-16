@@ -1,8 +1,6 @@
-// 配置从 shell 写入的凭据/地址 JSON 读取（/tmp/d3-credentials.json）；缺失回退默认值。
 const _fs0 = require('fs');
 let _cfg = {};
-try { if (_fs0.existsSync('/tmp/d3-credentials.json')) _cfg = JSON.parse(_fs0.readFileSync('/tmp/d3-credentials.json', 'utf8')); } catch (_) {}
-
+try { if (_fs0.existsSync('/tmp/d3-credentials.json')) _cfg = JSON.parse(_fs0.readFileSync('/tmp/d3-credentials.json','utf8')); } catch (_) {}
 const TASK_SPACE_NAME = 'd3-shortage-auto'
 const ORDER_PAGE_URL = _cfg.orderCheckUrl || 'https://d3.diansan.com/omni/order/order-check/indexFeature/index.html'
 const D3_TENANT = _cfg.tenant || 'REPLACE_WITH_YOUR_D3_TENANT'
@@ -40,9 +38,6 @@ async function pjs(code) { return await ego.helpers.js(code) }
   // 登录检查
   let url = await pjs('return location.href')
   if (url.includes('/login/')) {
-    if (!D3_PASSWORD) {
-      throw new Error('需要登录但未配置 D3_PASSWORD：请在 scripts/config.env 填写，或先在该 ego task space 手动登录一次。')
-    }
     console.log('[*] 需要登录...')
     await ego.helpers.fillInput('#tenantName', D3_TENANT); await sleep(500)
     await ego.helpers.fillInput('#userName', D3_USERNAME); await sleep(500)

@@ -14,7 +14,7 @@
 //   - 待审核列表里找不到的单号 = 未同步，保留待处理下轮（绝不假去重）
 
 const DEFAULT_TASK_SPACE = 'd3-budan';
-var REPLACEMENT_SKU = 'FF000748';
+const REPLACEMENT_SKU = 'FF000748';
 
 // 净化粘贴带入的异常字符（2026-09-08）：
 // ① NFKC 归一化：全角数字/字母/标点 → 半角；
@@ -32,28 +32,26 @@ function sanitizeCode(s) {
 function splitCodes(raw) {
   return sanitizeCode(raw).split(/[\n\r,，;；\s\t]+/).map(function(x){return x.trim();}).filter(Boolean);
 }
-var D3_ORDER_URL = 'https://d3.diansan.com/omni/order/order-check/indexFeature/index.html';
+const D3_ORDER_URL = 'https://d3.diansan.com/omni/order/order-check/indexFeature/index.html';
 // 出库计划单(通知成功)页：已审核并已通知仓库的 D3 单。用于自补单 notFound 超时二次核实
-var D3_PLAN_URL = 'https://d3.diansan.com/omni/3rd-warehousing/stock-out-plan/index.html?stockPlanStatus=NOTIFY_SUCCESS';
+const D3_PLAN_URL = 'https://d3.diansan.com/omni/3rd-warehousing/stock-out-plan/index.html?stockPlanStatus=NOTIFY_SUCCESS';
+// 全部状态计划单页（不带 stockPlanStatus）：二次核实用，覆盖 通知成功/已完成/已取消
+const D3_PLAN_URL_ALL = 'https://d3.diansan.com/omni/3rd-warehousing/stock-out-plan/index.html';
 // 自补单 notFound 后到出库计划单二次核实的龄期阈值（分钟）：40=约45分钟；两列表都查不到再等到 60 分钟才 @ 人
 const PLAN_VERIFY_MIN = 40;
 const PLAN_UNSYNC_ALERT_MIN = 60;
-var SELLER_MEMO = '0000';
+const SELLER_MEMO = '0000';
 const EXCEPTION_REASON = '运营通知添加异常/不发货';
-// 跨轮次成功台账：默认放项目 .state 目录；实际路径由 shell 通过输入 JSON 的 ledgerPath 传入。
-var LEDGER_PATH = (function(){ try { return require('path').join(__dirname, '..', '.state', 'budan-ledger.json'); } catch(_) { return '/tmp/budan-ledger.json'; } })();
-
-// 从凭据文件（shell 生成）覆盖地址/业务常量（不影响登录密码，补单流程复用浏览器登录态）
-function applyCredentialFile(fs, credFile) {
+// 跨轮次成功台账：记录已换货+审核成功（或已转异常）的原始单号，避免它们离开待审核池后被误判“未同步”
+var LEDGER_PATH = (require('os').homedir()) + '/.openclaw/workspace/skills/d3-coldchain/scripts/budan-ledger.json';
+// 结局B（原货被放行→取消计划单→拉回重换）全过程事件留痕，供巡检 cron 第 3 层监控（2026-09-15）
+var RESCUE_EVENTS_PATH = (require('os').homedir()) + '/.openclaw/workspace/skills/d3-coldchain/scripts/plan-rescue-events.jsonl';
+// 追加一条救回事件（JSONL）。巡检脚本按行读取；7 天裁剪在巡检侧做，这里只追加。
+function appendRescueEvent(fs, ev) {
   try {
-    if (credFile && fs.existsSync(credFile)) {
-      const c = JSON.parse(fs.readFileSync(credFile, 'utf8'));
-      if (c.orderCheckUrl) D3_ORDER_URL = c.orderCheckUrl;
-      if (c.planUrl) D3_PLAN_URL = c.planUrl;
-      if (c.replacementSku) REPLACEMENT_SKU = c.replacementSku;
-      if (c.sellerMemo) SELLER_MEMO = c.sellerMemo;
-    }
-  } catch(_) {}
+    ev.ts = new Date().toISOString();
+    fs.appendFileSync(RESCUE_EVENTS_PATH, JSON.stringify(ev) + '\n', 'utf8');
+  } catch (e) { console.log('[budan] 救回事件写入失败: ' + e.message); }
 }
 
 function loadLedger(fs) {
@@ -76,7 +74,7 @@ function saveLedger(fs, ledger) {
   // 【读-合并-原子写】2026-09-09 修复并发覆盖丢台账：
   // cron 300s 超时会 SIGKILL 掉 shell（trap 放锁），但 ego-browser 子进程可能成孤儿还在跑；
   // 下一轮拿到新锁又起一个 ego，两个进程各自在启动时读入旧台账快照、结束时全量 writeFileSync，
-  // 后写的整份覆盖先写的 → 先成功记台账的单号被冲掉（案例 <平台单号A> 14:29 曾命中 D3 <D3单号a>
+  // 后写的整份覆盖先写的 → 先成功记台账的单号被冲掉（案例 3616411011514621 14:29 曾命中 D3 1701658
   // 成功，之后却从台账消失）。这里改为写入前重新读磁盘最新台账，只把本进程新增/确认成功的单号 merge 进去，
   // 绝不整份覆盖；再用 临时文件+rename 原子落盘（rename 同盘原子），并对短暂冲突重试。
   try {
@@ -108,6 +106,25 @@ function saveLedger(fs, ledger) {
       catch (e) { try { fs.unlinkSync(tmp); } catch (_) {} if (attempt === 4) throw e; }
     }
   } catch (e) { console.log('[budan] 台账写入失败: ' + e.message); }
+}
+
+// 【2026-09-15 事故防护】只允许通过 d3-budan-process.sh 启动（它持有 /tmp/d3-budan.lock 全局互斥锁
+// 并负责超时后整组杀 ego）。禁止绕过 shell 直接 `ego-browser nodejs < ego-budan.js` 裸跑：
+// cron 超时 SIGKILL 外层 bash 后，旧 ego 可能成孤儿仍在同一 task space 操作 D3 页面；此时若手动
+// 裸跑重跑（同一 space），两个 ego 会交叉选中/读明细/换货/审核，导致原货未换成就被审核放行
+// （案例 3621469000547391）。ego 运行时是沙箱，自定义 env 传不进来，故用锁目录哨兵：shell 拿锁后
+// 写 /tmp/d3-budan.lock/pid（持锁 shell PID），trap 退出时整目录删除。裸跑时要么没锁目录、要么锁主
+// PID 已死（SIGKILL 残留），一律拒绝。
+function assertLaunchedUnderLock() {
+  try {
+    var fs = require('fs');
+    var pid = parseInt(fs.readFileSync('/tmp/d3-budan.lock/pid', 'utf8').trim(), 10);
+    if (pid > 0 && process.kill(pid, 0)) { return; }   // 持锁 shell 存活 → 本次是它拉起的，放行
+  } catch (e) { /* ESRCH=进程不存在，或文件缺失 */ }
+  console.error('[budan] ❌ 安全拦截：ego-budan.js 必须通过 d3-budan-process.sh 运行（需要其全局锁防并发）。');
+  console.error('[budan]    禁止直接裸跑 ego-browser nodejs。脚本超时/被杀时不要手动重跑，等下一个 5 分钟轮自动接管。');
+  console.error('[budan]    确需人工调试：先在一个终端持有 /tmp/d3-budan.lock（mkdir + 写存活 pid），确认无其他 ego 进程后再跑。');
+  process.exit(2);
 }
 
 // task space 在 main() 里通过 useOrCreateTaskSpace(spaceName) 创建/选定
@@ -822,21 +839,39 @@ function submitAgeMin(submitTime) {
   return Math.floor((Date.now() - t) / 60000);
 }
 async function ensurePlanPage() {
+  // 用不限状态的计划单页（含 NOTIFY_SUCCESS 通知成功 / COMPLETED 已完成 / CANCELED 已取消等）。
+  // 2026-09-11 教训：被回退规则取消后重做成功的单，最终计划单状态是 COMPLETED，只查 NOTIFY_SUCCESS 会漏判成功。
   const url = await pjs('return location.href');
   if (!url.includes('stock-out-plan')) {
-    await ego.helpers.openOrReuseTab(D3_PLAN_URL);
+    await ego.helpers.openOrReuseTab(D3_PLAN_URL_ALL);
     await sleep(9000);
   }
 }
 async function planSearch(code) {
-  // 用原生 setter 写 #refOid（原始订单号）并点查询（与人工操作一致，已探针验证）
+  // 直接调组件 search：清状态过滤（查全部状态）+ 写 refOid。比点 UI 稳，能同时查到 已取消/通知成功/已完成。
   await pjs(`
-    var inp=document.getElementById('refOid');
-    var s=Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype,'value').set;
-    s.call(inp,${JSON.stringify(code)});
-    inp.dispatchEvent(new Event('input',{bubbles:true}));
-    inp.dispatchEvent(new Event('change',{bubbles:true}));
-    var b=document.querySelectorAll('button');for(var i=0;i<b.length;i++){if(b[i].innerText.trim()==='查询'&&b[i].offsetParent!==null){b[i].click();break;}}
+    var st=document.querySelectorAll('.spreadtable')[0];var v=st.__vue__,h=0,root=null;
+    while(v&&h<14){if(v.$options&&v.$options.name==='OutPlanIndexNext'){root=v;break;}v=v.$parent;h++;}
+    if(root){
+      // 【2026-09-15 事故修复】计划单页 searchFormData 打开时自带/残留创建时间范围
+      // (createTime/createTimeStart/createTimeEnd，实测默认近一个月) 和上一次查询的 refOid。
+      // 旧代码 Object.assign({},searchFormData,{includeStatus:undefined,refOid}) 会保留时间范围，
+      // 导致当天新创建的计划单被结束日期挡在外面、查不到→verifyOutPlan 误判“未同步”→结局B救回永不触发
+      // (案例 3621469000547391，计划单 09-15 创建，残留范围截止 09-11)。
+      // 必须白名单构造查询条件：只按原始单号查、不限状态，时间/其他筛选全部显式清空，
+      // 并同步清空 root.searchFormData，避免下一轮再带上残留。
+      var clean={includeStatus:undefined,refOid:${JSON.stringify(code)},
+        createTime:undefined,createTimeStart:undefined,createTimeEnd:undefined};
+      Object.keys(root.searchFormData||{}).forEach(function(k){
+        if(!(k in clean)){clean[k]=undefined;root.searchFormData[k]=undefined;}
+      });
+      root.searchFormData.includeStatus=undefined;
+      root.searchFormData.createTime=undefined;
+      root.searchFormData.createTimeStart=undefined;
+      root.searchFormData.createTimeEnd=undefined;
+      root.searchFormData.refOid=${JSON.stringify(code)};
+      root.search(clean);
+    }
   `);
 }
 async function planReadRow() {
@@ -879,7 +914,9 @@ async function planReadGoods(rowId) {
     });
   `).then(function(s){try{return JSON.parse(s);}catch(e){return [];}}).catch(function(){return [];});
 }
-// 核实单个 notFound 单号在出库计划单的状态。返回 {found,allFF,goods,rowId,sourceId}
+// 核实单个 notFound 单号在出库计划单的状态（查全部状态）。返回 {found,allFF,goods,rowId,sourceId,planStatus}
+// 一个原始单号可能有多条计划单：被回退取消的旧单(CANCELED)+重做后的新单(NOTIFY_SUCCESS/COMPLETED)。
+// 判定只看“最新一条非取消”计划单：其货品全 FF000748=成功；有原货=被放行事故。
 async function verifyOutPlan(code) {
   await ensurePlanPage();
   await planSearch(code);
@@ -891,13 +928,16 @@ async function verifyOutPlan(code) {
     if (rows.length) break;
   }
   if (!rows.length) return { found: false };
-  var row = rows[0];
+  // 选最新有效计划单：优先非 CANCELED；多条有效时取 id 最大（越晚创建 id 越大）
+  var active = rows.filter(function(r){ return (r.status||'').indexOf('CANCELED')<0; });
+  var pool = active.length ? active : rows;   // 全是已取消时也看最新一条（保守）
+  var row = pool.slice().sort(function(a,b){return (b.id||0)-(a.id||0);})[0];
   var goods = await planReadGoods(row.id);
   var skus = goods.map(function(g){return g.outerId;}).filter(Boolean);
   // 明细读不到时保守判 unknown（绝不把“没读到商品”当原货去取消，避免误取消正常计划单）
-  if (!skus.length) return { found: true, unknown: true, goods: [], rowId: row.id, sourceId: row.sourceId };
+  if (!skus.length) return { found: true, unknown: true, goods: [], rowId: row.id, sourceId: row.sourceId, planStatus: row.status };
   var allFF = skus.every(function(s){return s===REPLACEMENT_SKU;});
-  return { found: true, allFF: allFF, goods: goods, rowId: row.id, sourceId: row.sourceId };
+  return { found: true, allFF: allFF, goods: goods, rowId: row.id, sourceId: row.sourceId, planStatus: row.status, canceledCount: rows.length-active.length };
 }
 // 勾选出库计划单行 → 点“取消计划单” → 确认所有弹窗 → 等该单离开通知成功列表
 async function cancelOutPlan(code, rowId) {
@@ -929,31 +969,36 @@ async function cancelOutPlan(code, rowId) {
     if (acted !== '1') break;
   }
   await closeAllModals();
-  // 重新查询，等该单离开“通知成功”列表（取消生效）
+  // 重新查询判定取消是否生效。【2026-09-16 修复】取消后计划单行不会消失，而是状态变 CANCELED；
+  // 旧逻辑按“全部状态页查不到行”判成功，导致实际已取消却误报失败（案例合单 94010122）。
+  // 现按目标计划单行 status 含 CANCELED 判定；同时兼容旧预期（行确实消失也算成功）。
   await planSearch(code);
-  for (var w2 = 0; w2 < 10; w2++) {
+  for (var w2 = 0; w2 < 12; w2++) {
     await sleep(1500);
     var rr;
     try { rr = JSON.parse(await planReadRow()); } catch(e) { rr = []; }
     if (rr.length===1 && rr[0].none) rr=[];
-    if (!rr.length) { log('  ✅ 计划单已取消，订单应已回到待审核'); return true; }
+    if (!rr.length) { log('  ✅ 计划单行已消失，视为取消成功'); return true; }
+    var target = rr.find(function(x){ return Number(x.id) === Number(rowId); });
+    if (target && String(target.status||'').indexOf('CANCELED') >= 0) {
+      log('  ✅ 计划单 ' + rowId + ' 已置 CANCELED，取消成功，订单回到待审核');
+      return true;
+    }
+    // 出现一条更新的非取消计划单（id 更大）也可能是已被重做；但此处只负责取消，保守继续等目标行置 CANCELED
   }
-  log('  ⚠️ 取消计划单后该单仍在通知成功列表，需人工关注');
+  log('  ⚠️ 取消计划单后目标行未置 CANCELED，需人工关注');
   return false;
 }
 
 // ---------- 主流程 ----------
 async function main() {
+  assertLaunchedUnderLock();
   var fs = require('fs');
   var inputFile = (typeof globalThis !== 'undefined' && globalThis.__BUDAN_INPUT__) ? globalThis.__BUDAN_INPUT__ : '/tmp/budan-pending.json';
   var input = fs.readFileSync(inputFile, 'utf8');
   var parsed;
   try { parsed = JSON.parse(input.trim()); }
   catch(e) { console.error('JSON解析失败:', e.message); process.exit(1); }
-
-  // 由 shell 注入：台账路径与凭据文件（项目可搬迁的关键）
-  if (parsed && parsed.ledgerPath) LEDGER_PATH = parsed.ledgerPath;
-  applyCredentialFile(fs, parsed && parsed.credFile);
 
   // 并发轮次用各自独立的 ego task space（shell 分配 3 个命名 space 轮换，不存在则建、存在则复用，均继承登录态）
   var spaceName = (parsed && parsed.taskSpace) ? parsed.taskSpace : DEFAULT_TASK_SPACE;
@@ -1103,16 +1148,20 @@ async function main() {
   }
   if (newLedger > 0) { saveLedger(fs, ledger); log('台账新增成功单号: ' + newLedger); }
 
-  // 3.6 自补单 notFound 超时二次核实（2026-09-10）：满约45分钟仍在待审核池/台账都没有的单号，
-  // 去「出库计划单(通知成功)」按单号核实，自动闭环，尽量不 @ 人：
-  //   A 已通知仓库且货品全是 FF000748 → 其实成功：补台账，本轮直接算成功；
-  //   B 已通知仓库但有原货（没换货就被放行）→ 自动「取消计划单」拉回待审核，随后重做换货+审核；
-  //   C 出库计划单也没有 → 确实未同步，静默继续等；满 60 分钟仍没有才在 postprocess @ 人（疑处方单异常）。
+  // 3.6 补单 notFound 超时二次核实（2026-09-10 自补单；2026-09-11 扩到所有补单类型，含三方补单）：
+  // 满约45分钟仍在待审核池/台账都没有的补单单号，去出库计划单（全部状态）按单号核实，自动闭环：
+  //   A 最新有效计划单货品全 FF000748（含 NOTIFY_SUCCESS/COMPLETED）→ 其实成功：补台账；
+  //   B 最新有效计划单有原货（没换货就被放行）→ 自动「取消计划单」拉回待审核重做；
+  //   C 全部状态都查不到 → 确实未同步，静默等；满 60 分钟仍无才在 postprocess @ 人（疑处方单异常）。
+  // 注：同一单号可能多条计划单（被回退取消的 CANCELED 旧单 + 重做后 COMPLETED 新单），只看最新非取消单。
+  // 占单不做此核实（走异常拦截，不换 FF）。
   var planVerified = 0, planCancelled = 0;
   var rescuedCodes = [];          // B：已取消计划单、待本轮重做换货+审核的单号
+  var rescueFailures = {};        // B 失败留痕：recordId -> [{code,stage,error,planRowId,goods,submitterId,type}]
   var unsyncedOver60 = {};        // C：recordId -> true，满60分钟仍两列表皆无，交 postprocess @ 一次
   var needPlanVerify = allEntries.filter(function(e){
-    return !e.manual && String(e.type||'').indexOf('自补单')>=0 && submitAgeMin(e.submitTime) >= PLAN_VERIFY_MIN;
+    var t = String(e.type||'');
+    return !e.manual && t.indexOf('补单')>=0 && t.indexOf('占单')<0 && submitAgeMin(e.submitTime) >= PLAN_VERIFY_MIN;
   });
   if (needPlanVerify.length) {
     for (var e of needPlanVerify) {
@@ -1144,9 +1193,23 @@ async function main() {
           log('  🔎 出库计划单核实成功（已是运费链接2）: ' + code2 + (pv.sourceId?(' D3 '+pv.sourceId):''));
         } else {
           // 结局 B：原货被放行，取消计划单拉回重做
-          log('  🚨 出库计划单中为原货（' + (pv.goods||[]).map(function(g){return g.outerId;}).join(',') + '），取消计划单: ' + code2);
+          var origSkusPlan = (pv.goods||[]).map(function(g){return g.outerId;});
+          log('  🚨 出库计划单中为原货（' + origSkusPlan.join(',') + '），取消计划单: ' + code2);
+          appendRescueEvent(fs, { stage: 'detected_original_goods', recordId: e.recordId, orderCode: code2,
+            planRowId: pv.rowId, sourceId: pv.sourceId, planStatus: pv.planStatus, goods: pv.goods||[],
+            submitterId: e.submitterId||'', type: e.type||'' });
           var okCancel = await cancelOutPlan(code2, pv.rowId);
-          if (okCancel) { planCancelled++; rescuedCodes.push(code2); }
+          if (okCancel) {
+            planCancelled++; rescuedCodes.push(code2);
+            appendRescueEvent(fs, { stage: 'plan_cancelled', recordId: e.recordId, orderCode: code2,
+              planRowId: pv.rowId, sourceId: pv.sourceId, submitterId: e.submitterId||'', type: e.type||'' });
+          } else {
+            appendRescueEvent(fs, { stage: 'cancel_failed', recordId: e.recordId, orderCode: code2,
+              planRowId: pv.rowId, sourceId: pv.sourceId, goods: pv.goods||[],
+              error: '取消计划单后该单仍在列表', submitterId: e.submitterId||'', type: e.type||'' });
+            (rescueFailures[e.recordId] = rescueFailures[e.recordId]||[]).push(
+              { code: code2, stage: 'cancel_plan', error: '取消计划单失败（取消后仍在出库计划单列表）', planRowId: pv.rowId, goods: origSkusPlan, submitterId: e.submitterId||'', type: e.type||'' });
+          }
         }
       }
     }
@@ -1162,7 +1225,17 @@ async function main() {
       var reDone = {};
       for (var rc of rescuedCodes) {
         var hitRow = reRows.find(function(r){ return r.code===rc || (r.refOids||[]).indexOf(rc)>=0; });
-        if (!hitRow) { log('  ⚠️ 计划单已取消但暂未在待审核读到 ' + rc + '（下一轮补换货）'); continue; }
+        if (!hitRow) {
+          log('  ⚠️ 计划单已取消但暂未在待审核读到 ' + rc + '（下一轮补换货）');
+          // 找到该单号所属记录以带 recordId/提交人
+          var ownerRec = allEntries.find(function(x){return (x.orderCodes||[]).indexOf(rc)>=0;});
+          var ownerRid = ownerRec ? ownerRec.recordId : '';
+          appendRescueEvent(fs, { stage: 'rescue_not_back_in_pending', recordId: ownerRid, orderCode: rc,
+            error: '计划单已取消但本轮未在待审核读到，下一轮补', submitterId: ownerRec?(ownerRec.submitterId||''):'', type: ownerRec?(ownerRec.type||''):'' });
+          (rescueFailures[ownerRid] = rescueFailures[ownerRid]||[]).push(
+            { code: rc, stage: 'back_to_pending', error: '取消计划单后未在待审核列表读到（下一轮自动补换货，若持续需人工）', submitterId: ownerRec?(ownerRec.submitterId||''):'', type: ownerRec?(ownerRec.type||''):'' });
+          continue;
+        }
         if (reDone[hitRow.id]) continue;
         reDone[hitRow.id] = true;
         var rr2 = await processBudanD3Order(hitRow);
@@ -1174,8 +1247,18 @@ async function main() {
           cov2.forEach(function(x){ if (!ledger.orders[x] || !ledger.orders[x].success) {
             ledger.orders[x] = { success:true, d3Id: rr2.d3Id||hitRow.id, kind:'budan',
               origSku: rr2.origSku||'', origName: rr2.origName||'', ts:Date.now(), rescued:true }; newLedger++; } });
+          var ownOk = allEntries.find(function(x){return (x.orderCodes||[]).indexOf(rc)>=0;});
+          appendRescueEvent(fs, { stage: 'rescue_rework_success', recordId: ownOk?ownOk.recordId:'',
+            orderCode: rc, d3Id: rr2.d3Id||hitRow.id, d3Code: rr2.d3Code||hitRow.code,
+            submitterId: ownOk?(ownOk.submitterId||''):'', type: ownOk?(ownOk.type||''):'' });
         } else {
           log('  ⚠️ 拉回后重做未成功 ' + rc + ': ' + rr2.error);
+          var ownerRec2 = allEntries.find(function(x){return (x.orderCodes||[]).indexOf(rc)>=0;});
+          var ownerRid2 = ownerRec2 ? ownerRec2.recordId : '';
+          appendRescueEvent(fs, { stage: 'rescue_rework_failed', recordId: ownerRid2, orderCode: rc,
+            d3Id: hitRow.id, error: rr2.error, submitterId: ownerRec2?(ownerRec2.submitterId||''):'', type: ownerRec2?(ownerRec2.type||''):'' });
+          (rescueFailures[ownerRid2] = rescueFailures[ownerRid2]||[]).push(
+            { code: rc, stage: 'rework', error: '拉回待审核后重做失败: ' + rr2.error, d3Id: hitRow.id, submitterId: ownerRec2?(ownerRec2.submitterId||''):'', type: ownerRec2?(ownerRec2.type||''):'' });
         }
       }
       if (newLedger > 0) saveLedger(fs, ledger);
@@ -1255,6 +1338,7 @@ async function main() {
       pendingCodes: pendingCodes,
       conflictCodes: conflictCodes,
       unsyncedOver60: !!unsyncedOver60[rec.recordId],
+      rescueFailures: rescueFailures[rec.recordId] || [],
       allSuccess: recordOk
     });
   }

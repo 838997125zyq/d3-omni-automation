@@ -5,17 +5,14 @@ const fs = require('fs')
 const params = JSON.parse(fs.readFileSync('/tmp/d3-coldchain-params.json', 'utf8'))
 const { skuList, exceptionReason, skuCount } = params
 
-// 登录/地址配置：参数 → 凭据文件 → 默认；密码不硬编码在仓库
-try {
-  if (!params.orderPageUrl && params.credFile && fs.existsSync(params.credFile)) {
-    Object.assign(params, JSON.parse(fs.readFileSync(params.credFile, 'utf8')))
-  }
-} catch (_) {}
 const TASK_SPACE_NAME = 'd3-coldchain-auto'
-const ORDER_PAGE_URL = params.orderPageUrl || 'https://d3.diansan.com/omni/order/order-check/indexFeature/index.html'
-const D3_TENANT = params.tenant || 'REPLACE_WITH_YOUR_D3_TENANT'
-const D3_USERNAME = params.username || ''
-const D3_PASSWORD = params.password || ''
+if (params && params.credFile && fs.existsSync(params.credFile)) {
+  try { Object.assign(params, JSON.parse(fs.readFileSync(params.credFile, 'utf8'))) } catch (_) {}
+}
+const ORDER_PAGE_URL = (params && (params.orderPageUrl || params.orderCheckUrl)) || 'https://d3.diansan.com/omni/order/order-check/indexFeature/index.html'
+const D3_TENANT = (params && params.tenant) || 'REPLACE_WITH_YOUR_D3_TENANT'
+const D3_USERNAME = (params && params.username) || ''
+const D3_PASSWORD = (params && params.password) || ''
 
 const sleep = (ms) => new Promise(r => setTimeout(r, ms))
 async function pjs(code) { return await ego.helpers.js(code) }
@@ -47,9 +44,6 @@ async function pjs(code) { return await ego.helpers.js(code) }
   // 检查登录
   let url = await pjs('return location.href')
   if (url.includes('/login/')) {
-    if (!D3_PASSWORD) {
-      throw new Error('需要登录但未配置 D3_PASSWORD：请在 scripts/config.env 填写，或先在该 ego task space 手动登录一次。')
-    }
     console.log('[*] 需要登录...')
     await ego.helpers.fillInput('#tenantName', D3_TENANT); await sleep(500)
     await ego.helpers.fillInput('#userName', D3_USERNAME); await sleep(500)

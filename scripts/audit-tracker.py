@@ -6,30 +6,20 @@
 
 唯一索引模型（2026-09-11）：
 - SKU编码 是唯一业务索引，商品名仅展示、不参与任何逻辑。
-- 需在拦截表额外创建单选字段「是否最新记录」（选项：是/否），field id 见 F_LATEST。
-  全新部署时该字段 id 会不同，请在钉钉表建好后把实际 field id 填到下方 F_LATEST，
-  并运行 scripts/migrate-latest-flag.py 回填存量记录。
-- 一个 SKU 同一时刻只有一行 = 是（活跃行），状态在 待拦截/已拦截/待恢复 间流转。
+- 新增「是否最新记录」单选字段（是/否）：
+  * 一个 SKU 同一时刻只有一行 = 是（活跃行），状态在 待拦截/已拦截/待恢复 间流转。
   * D3 恢复成功 → 已恢复 + 是否最新=否，成为历史行。
   * 恢复连续失败熔断 → 状态保持待恢复 + 是否最新=否（人工处理，cron 不再捡拾）。
 - 同一 SKU 再次提交：不新建行，活跃行追加提交人；若活跃行处于待恢复，则撤销恢复回到已拦截。
 """
 import sys, os, json, subprocess, datetime, tempfile
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 try:
-    from d3config import (
-        ATABLE_BASE as BASE_ID, TABLE_AUDIT as TABLE_ID,
-        FAIL_STATE_FILE, BATCH_STATE_FILE,
-    )
+    from d3config import ATABLE_BASE as BASE_ID, TABLE_AUDIT as TABLE_ID
 except Exception:
-    BASE_ID = "REPLACE_WITH_YOUR_BASE_ID"
-    TABLE_ID = "REPLACE_WITH_TABLE_ID_AUDIT"
-    _d = os.path.dirname(os.path.abspath(__file__))
-    FAIL_STATE_FILE = os.path.join(_d, ".audit-failstate.json")
-    BATCH_STATE_FILE = os.path.join(_d, ".batch_state")
+    BASE_ID = "REPLACE_WITH_YOUR_BASE_ID"; TABLE_ID = "REPLACE_WITH_TABLE_ID_AUDIT"
 
-# 字段 ID（与具体多维表强绑定，迁移到全新表时按实际 field id 调整）
+# 字段 ID
 F_SKU = "5TH6gCx"
 F_NAME = "LWMH1H6"
 F_TYPE = "A9gpH5b"
@@ -42,9 +32,7 @@ F_INTERCEPT_TIME = "MUsMxuj"
 F_RESTORE_TIME = "60XfWwi"
 F_D3_GOODS_ID = "U89ORbU"
 F_ERROR = "okBCsmC"
-_fld_latest = os.environ.get("D3_FIELD_LATEST", "").strip()
-# 未配置或仍是占位符时，退回随原环境导出的 field id；全新部署务必改成自己的字段 id
-F_LATEST = _fld_latest if _fld_latest and not _fld_latest.startswith("REPLACE_WITH") else "wb36Dnu"  # 是否最新记录（单选 是/否）
+F_LATEST = "wb36Dnu"   # 是否最新记录（单选 是/否）
 
 STATUS_WAITING = "待拦截"
 STATUS_INTERCEPTED = "已拦截"
@@ -64,6 +52,7 @@ _STATUS_RANK = {
 
 # 连续失败熔断阈值：同一 SKU 失败 N 次后停止自动重试/群发，等人工处理
 FAIL_THRESHOLD = 3
+FAIL_STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".audit-failstate.json")
 
 
 def _load_failstate():
@@ -77,8 +66,7 @@ def _load_failstate():
 def _save_failstate(state):
     try:
         d = os.path.dirname(FAIL_STATE_FILE)
-        os.makedirs(d, exist_ok=True) if d else None
-        fd, tmp = tempfile.mkstemp(dir=d or ".", suffix=".tmp")
+        fd, tmp = tempfile.mkstemp(dir=d, suffix=".tmp")
         with os.fdopen(fd, "w") as f:
             json.dump(state, f, ensure_ascii=False, indent=1)
         os.replace(tmp, FAIL_STATE_FILE)
@@ -196,11 +184,12 @@ def fetch_records(status_filter=None, active_only=True):
     for sku, recs in groups.items():
         if active_only:
             actives = [r for r in recs if r["latest"] == LATEST_YES]
-            if not actives:
+            pool = actives if actives else []
+            if not pool:
                 continue
-            pool = actives
         else:
             pool = recs
+        # 主行选择：状态优先级高者；同级批次最大；再同级取记录较新者
         best = sorted(pool, key=lambda r: (_STATUS_RANK.get(r["status"], 0),
                                            _batch_int(r), r["recordId"]), reverse=True)[0]
         result[sku] = best
@@ -209,9 +198,10 @@ def fetch_records(status_filter=None, active_only=True):
 
 def get_next_batch_no():
     """获取下一个批次号（全局递增，不依赖表中现有数据）"""
+    state_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), '.batch_state')
     file_max = 0
     try:
-        with open(BATCH_STATE_FILE, 'r') as f:
+        with open(state_file, 'r') as f:
             file_max = int(f.read().strip())
     except Exception:
         pass
@@ -225,10 +215,7 @@ def get_next_batch_no():
 
     next_no = max(file_max, table_max) + 1
     try:
-        d = os.path.dirname(BATCH_STATE_FILE)
-        if d:
-            os.makedirs(d, exist_ok=True)
-        with open(BATCH_STATE_FILE, 'w') as f:
+        with open(state_file, 'w') as f:
             f.write(str(next_no))
     except Exception:
         pass
@@ -269,7 +256,9 @@ def batch_create(items, batch_no, batch_remark, submitter):
     活跃行正处于「待恢复」时撤销恢复（回到已拦截，D3 规则此时尚未删除）。
 
     返回:
-      created / skipped / restored_cancelled
+      created: 新建 SKU 列表
+      skipped: 已活跃跳过的 SKU 列表
+      restored_cancelled: 撤销恢复的 SKU 列表
       skipped_detail: [{sku,batch,status,name,submitters,reason}]
       batch_no: 本轮实际批次号（无新建为 None，懒分配防跳号）
     """
@@ -294,6 +283,7 @@ def batch_create(items, batch_no, batch_remark, submitter):
 
         reason = "exists"
         if rec["status"] == STATUS_PENDING_RESTORE:
+            # 恢复还没执行（D3 规则仍在）→ 撤销恢复，回到已拦截
             updates.append({"recordId": rec["recordId"], "cells": {
                 F_STATUS: STATUS_INTERCEPTED,
                 F_LATEST: LATEST_YES,
@@ -302,6 +292,7 @@ def batch_create(items, batch_no, batch_remark, submitter):
             restored_cancelled.append(sku)
             reason = "restore_cancelled"
 
+        # 追加提交人（文本字段去重累加）
         new_submitters = _append_submitter(rec.get("submitter", ""), submitter)
         if new_submitters != rec.get("submitter", ""):
             updates.append({"recordId": rec["recordId"], "cells": {
@@ -324,6 +315,7 @@ def batch_create(items, batch_no, batch_remark, submitter):
     created = []
     actual_batch = None
     if to_create:
+        # 懒分配：确认有新记录才取批次号，避免空触发耗号跳号
         if not batch_no:
             batch_no = get_next_batch_no()
         actual_batch = batch_no
@@ -374,7 +366,10 @@ def mark_intercepted(sku, d3_goods_id=""):
 
 
 def mark_restore_pending(skus=None, batch_no=None):
-    """活跃行（待拦截/已拦截）标记为待恢复，是否最新保持「是」。"""
+    """
+    活跃行（待拦截/已拦截）标记为待恢复，是否最新保持「是」。
+    返回待恢复 SKU 列表。
+    """
     records = {}
     records.update(fetch_records(STATUS_WAITING))
     records.update(fetch_records(STATUS_INTERCEPTED))

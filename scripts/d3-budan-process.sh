@@ -14,7 +14,7 @@ POST_PY="$SCRIPT_DIR/budan-postprocess.py"
 # 操作同一批 D3 订单：一个 tab 已换货/审核，另一个 tab 读到中间态报“换货弹窗未打开/
 # 货品行未变运费链接2”的假失败，甚至在换货未完成时订单被放行审核（原货流出）。
 # 现改为：拿不到锁说明上一轮还在跑，本轮直接跳过，等下一个 5 分钟轮，绝不并发。
-LOCK_DIR="$D3_RUN_DIR/d3-budan.lock"
+LOCK_DIR="/tmp/d3-budan.lock"
 _lwarn() { echo "[!] $*" >&2; }
 # 杀掉上一轮残留的 ego-browser 进程组（cron 超时 SIGKILL shell 后，ego 子进程可能成孤儿继续跑，
 # 与新一轮并发操作同一批 D3 单、还会互相覆盖台账）。锁目录里 ego.pgid 记录其独立进程组 ID。
@@ -73,8 +73,8 @@ case "$SPACE_INDEX" in
 esac
 export TASK_SPACE
 
-ATABLE_BASE="$D3_ATABLE_BASE"
-ATABLE_TABLE="$D3_TABLE_BUDAN"
+ATABLE_BASE="${D3_ATABLE_BASE:-REPLACE_WITH_YOUR_BASE_ID}"
+ATABLE_TABLE="${D3_TABLE_BUDAN:-REPLACE_WITH_TABLE_ID_BUDAN}"
 
 F_ORDER_CODE="01ZM8y7"
 F_TYPE="8ieSYcc"
@@ -93,9 +93,6 @@ warn() { echo "[!] $*" >&2; }
 FILTERS='{"operator":"or","operands":[{"operator":"eq","operands":["VJQCRFk","待处理"]},{"operator":"un_exist","operands":["VJQCRFk"]}]}'
 FIELD_IDS="01ZM8y7,8ieSYcc,LHyIW6D,VJQCRFk,g6Tme2D"
 step "查询钉钉表格待处理记录..."
-STATE_DIR="${D3_STATE_DIR:-$SCRIPT_DIR/../.state}"
-mkdir -p "$STATE_DIR" 2>/dev/null || STATE_DIR="$D3_RUN_DIR"
-export D3_STATE_DIR="$STATE_DIR"
 PENDING_JSON=$(dws aitable record query \
   --base-id "$ATABLE_BASE" \
   --table-id "$ATABLE_TABLE" \
@@ -159,13 +156,11 @@ ok "找到 $PENDING_COUNT 条待处理记录"
 
 # 2. 通过 ego-browser 执行D3操作
 step "通过 ego-browser 执行D3操作（task space $TASK_SPACE）..."
-write_d3_credentials
-LEDGER_FILE="$STATE_DIR/budan-ledger.json"
-# 每轮独立临时输入文件，避免并发轮次互写临时文件
-INPUT_FILE="$D3_RUN_DIR/budan-pending-$$-$RANDOM.json"
-python3 -c "import json,sys; print(json.dumps({'taskSpace': '$TASK_SPACE', 'ledgerPath': '$LEDGER_FILE', 'credFile': '$D3_CRED_FILE', 'records': json.loads(sys.stdin.read())}, ensure_ascii=False))" <<< "$PENDING_JSON" > "$INPUT_FILE"
-EGO_OUT="$D3_RUN_DIR/budan-ego-$$-$RANDOM.out"
-EGO_RUNJS="$D3_RUN_DIR/budan-run-$$-$RANDOM.js"
+# 每轮独立临时输入文件，避免并发轮次互写 /tmp/budan-pending.json
+INPUT_FILE="/tmp/budan-pending-$$-$RANDOM.json"
+python3 -c "import json,sys; print(json.dumps({'taskSpace': '$TASK_SPACE', 'records': json.loads(sys.stdin.read())}, ensure_ascii=False))" <<< "$PENDING_JSON" > "$INPUT_FILE"
+EGO_OUT="/tmp/budan-ego-$$-$RANDOM.out"
+EGO_RUNJS="/tmp/budan-run-$$-$RANDOM.js"
 { echo "globalThis.__BUDAN_INPUT__='$INPUT_FILE';"; cat "$EGO_JS"; } > "$EGO_RUNJS"
 # 关键：用带 `set -m` 的子 shell 让 ego 在【独立进程组】后台运行，并把其 PID(=进程组 PGID) 写入锁目录。
 # cron 超时杀 shell 时，trap（或下轮 stale 接管）能 `kill -PGID` 把 ego-browser 及其子孙整组杀光，
@@ -180,7 +175,7 @@ bash -c '
 EGO_WRAP=$!
 wait "$EGO_WRAP" || true
 EGO_OUTPUT=$(cat "$EGO_OUT" 2>/dev/null || true)
-rm -f "$EGO_OUT" "$EGO_RUNJS" "$INPUT_FILE" "$LOCK_DIR/ego.pgid" "$D3_CRED_FILE" 2>/dev/null || true
+rm -f "$EGO_OUT" "$EGO_RUNJS" "$INPUT_FILE" "$LOCK_DIR/ego.pgid"
 echo "$EGO_OUTPUT" >&2
 
 RESULT_JSON=$(echo "$EGO_OUTPUT" | grep '^RESULT_JSON:' | sed 's/^RESULT_JSON://')
@@ -190,7 +185,7 @@ if [ -z "$RESULT_JSON" ]; then
 fi
 
 # 3. 回写表格 + 发群通知
-TMP_RESULT="$D3_RUN_DIR/budan-result-$$-$RANDOM.json"
+TMP_RESULT="/tmp/budan-result-$$-$RANDOM.json"
 echo "$RESULT_JSON" > "$TMP_RESULT"
 python3 "$POST_PY" "$TMP_RESULT"
 rm -f "$TMP_RESULT"

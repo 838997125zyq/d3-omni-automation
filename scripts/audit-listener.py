@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 钉钉群消息轮询监听服务
-- 每 15 秒拉取"<公司简称>补单-测试群"最近消息
+- 每 15 秒拉取"亿民补单-测试群"最近消息
 - 识别 SKU 列表 → 写入拦截表 → 回复确认
 - 识别恢复指令 → 更新状态 → 回复确认
 - 不走 LLM，零 token 消耗
@@ -17,22 +17,15 @@ try:
 except Exception:
     notify_ledger = None
 
-sys.path.insert(0, SCRIPT_DIR)
 try:
-    from d3config import (
-        NOTIFY_GROUP as GROUP_ID, ROBOT_CODE,
-        LISTENER_PID_FILE as PID_FILE,
-        LISTENER_LOG_FILE as LOG_FILE,
-        PROCESSED_FILE,
-    )
+    from d3config import NOTIFY_GROUP as GROUP_ID, ROBOT_CODE
 except Exception:
-    GROUP_ID = "REPLACE_WITH_YOUR_GROUP_CONVERSATION_ID"
-    ROBOT_CODE = "REPLACE_WITH_YOUR_ROBOT_CODE"
-    PID_FILE = "/tmp/d3-audit-listener.pid"
-    LOG_FILE = "/tmp/d3-audit-listener.log"
-    PROCESSED_FILE = "/tmp/d3-audit-processed.json"
+    GROUP_ID = "REPLACE_WITH_YOUR_GROUP_CONVERSATION_ID"; ROBOT_CODE = "REPLACE_WITH_YOUR_ROBOT_CODE"
 
 POLL_INTERVAL = 15  # 秒
+PID_FILE = "/tmp/d3-audit-listener.pid"
+LOG_FILE = "/tmp/d3-audit-listener.log"
+PROCESSED_FILE = "/tmp/d3-audit-processed.json"
 
 # 已知的 SKU 正则
 SKU_SEGMENT = r'[A-Z][A-Z0-9]*(?:\*[0-9]+)?'
@@ -450,7 +443,7 @@ def main_loop():
                 sender_open_id = msg.get("senderOpenDingTalkId", "")
 
                 # 跳过机器人自己发的消息
-                if sender and ("<机器人名>" in sender or "糖果" in sender):
+                if sender and ("MAC糖果" in sender or "糖果" in sender):
                     processed.add(msg_id)
                     continue
 

@@ -3,17 +3,12 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-# shellcheck disable=SC1091
-source "$SCRIPT_DIR/lib-config.sh"
-STATE_DIR="${D3_STATE_DIR:-$SCRIPT_DIR/../.state}"
-mkdir -p "$STATE_DIR" 2>/dev/null || STATE_DIR="${D3_RUN_DIR:-/tmp}"
 LISTENER="$SCRIPT_DIR/audit-listener.py"
-PID_FILE="$STATE_DIR/d3-audit-listener.pid"
-LOG_FILE="$STATE_DIR/d3-audit-listener.log"
-LAUNCHD_ERR_LOG="$STATE_DIR/d3-audit-listener.launchd.err.log"
+PID_FILE="/tmp/d3-audit-listener.pid"
+LOG_FILE="/tmp/d3-audit-listener.log"
 AUDIT_SCRIPT="$SCRIPT_DIR/d3-audit-policy.sh"
 
-LABEL="${D3_LISTENER_LABEL:-com.d3omni.audit-listener}"
+LABEL="com.yimin.d3-audit-listener"
 PLIST="$HOME/Library/LaunchAgents/${LABEL}.plist"
 UID_NUM="$(id -u)"
 LAUNCHD_DOMAIN="gui/${UID_NUM}/${LABEL}"
@@ -76,7 +71,7 @@ case "${1:-status}" in
       ok "✅ 监听服务已由 launchd 托管 (PID ${pid:-?})，崩溃/重启后自动拉起"
       echo "   日志: tail -f $LOG_FILE"
     else
-      err "启动失败，查看: $LAUNCHD_ERR_LOG"
+      err "启动失败，查看: /tmp/d3-audit-listener.launchd.err.log"
       exit 1
     fi
     ;;

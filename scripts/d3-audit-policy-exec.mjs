@@ -11,22 +11,11 @@
  *      待添加的必须能搜到、待删除的必须搜不到。复核不过的算失败，绝不假成功。
  * 输出: RESULTS:{json}
  */
-import { readFileSync, existsSync } from 'fs';
+import { readFileSync } from 'fs';
 const payload = JSON.parse(readFileSync('/tmp/d3-audit-payload.json', 'utf8'));
 const addList = payload.add || [];
 const delList = payload.delete || [];
-
-// 统一配置：优先读 shell 写入的凭据/地址 JSON（/tmp/d3-credentials.json），
-// 缺失时回退原始默认值，保证单独运行也能工作。
-function loadCfg() {
-  for (const p of ['/tmp/d3-credentials.json']) {
-    try { if (existsSync(p)) return JSON.parse(readFileSync(p, 'utf8')); } catch (_) {}
-  }
-  return {};
-}
-const _cfg = loadCfg();
-const DEFAULT_EDIT_URL = 'https://d3.diansan.com/omni/setting/policy/new-auto-audit/save/index.html?id=678962&action=edit';
-const EDIT_URL = _cfg.auditPolicyUrl || DEFAULT_EDIT_URL;
+const EDIT_URL = 'https://d3.diansan.com/omni/setting/policy/new-auto-audit/save/index.html?id=678962&action=edit';
 
 const results = { added: [], deleted: [], skipped: [], errors: [] };
 

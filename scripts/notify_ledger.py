@@ -10,10 +10,7 @@ import os
 import json
 import datetime
 
-try:
-    from d3config import NOTIFY_LEDGER_FILE as LEDGER
-except Exception:
-    LEDGER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "notify-keys.jsonl")
+LEDGER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "notify-keys.jsonl")
 
 
 def extract_key(stdout):

@@ -17,6 +17,13 @@ scripts/notify-keys.jsonl
 scripts/notify-keys.tmp
 scripts/dingtalk_users.db
 
+# 结局B救回监控：事件台账/去重/巡检状态（运行态）
+scripts/plan-rescue-events.jsonl
+scripts/plan-rescue-events.jsonl.*
+scripts/plan-rescue-alert.json
+scripts/plan-rescue-watch-state.json
+scripts/plan-rescue-watch-state.json.*
+
 # ===== Python / Node 缓存 =====
 __pycache__/
 *.pyc

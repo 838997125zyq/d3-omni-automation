@@ -2,12 +2,12 @@
 """回写补单结果到钉钉表格并发群通知"""
 import sys, json, subprocess, datetime, os
 
+# 钉钉 Base/表/群/机器人等配置从 scripts/config.env 经 d3config.py 读取（不入库）；缺配置用占位默认值
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 try:
     from d3config import (
         ATABLE_BASE, TABLE_BUDAN as ATABLE_TABLE, NOTIFY_GROUP, ROBOT_CODE,
-        TABLE_STAFF as STAFF_TABLE, RETRY_STATE_FILE, STALE_STATE_FILE,
-        NOTIFY_SENT_FILE,
+        TABLE_STAFF as STAFF_TABLE,
     )
 except Exception:
     ATABLE_BASE = "REPLACE_WITH_YOUR_BASE_ID"
@@ -15,10 +15,6 @@ except Exception:
     NOTIFY_GROUP = "REPLACE_WITH_YOUR_GROUP_CONVERSATION_ID"
     ROBOT_CODE = "REPLACE_WITH_YOUR_ROBOT_CODE"
     STAFF_TABLE = "REPLACE_WITH_TABLE_ID_STAFF"
-    _d = os.path.dirname(os.path.abspath(__file__))
-    RETRY_STATE_FILE = os.path.join(_d, "budan-retry.json")
-    STALE_STATE_FILE = os.path.join(_d, "budan-stale-alert.json")
-    NOTIFY_SENT_FILE = os.path.join(_d, "budan-notify-sent.json")
 # 部门-人员对应表（取平台=客服 的全员，补单失败时需 @客服组介入）
 STAFF_PLATFORM_FIELD = "6O9aB0Z"
 STAFF_USER_FIELD = "pbTluRY"
@@ -27,6 +23,7 @@ STAFF_USER_FIELD = "pbTluRY"
 # 在此之前保持「待处理」，让下一轮（5分钟后）自动重试：人工取消审核后订单重回待审核，
 # 下一轮即可换货成功并发成功通知。
 MAX_TRANSIENT_RETRY = 3
+RETRY_STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "budan-retry.json")
 
 # 自补单超时人工介入（2026-09-09 代总要求；当日 17:22 由 30 分钟放宽为 45 分钟；
 # 2026-09-10 改为二次核实闭环：45 分钟由 ego 自动出库计划单核实分流，此处只负责满 60 分钟
@@ -34,8 +31,12 @@ MAX_TRANSIENT_RETRY = 3
 STALE_AFTER_MIN = 40   # 仅保留参考；实际 @ 阈值用下面的 60 分钟
 PLAN_ALERT_AGE_MIN = 60
 STALE_ALERTED_TYPE = "自补单"   # 仅精确命中自补单；三方补单/占单不触发
+STALE_STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "budan-stale-alert.json")
 # 失败人工告警去重（2026-09-09 代总要求“只提醒一次”）：正常失败记录当轮即置「处理失败」、
 # cron 只捞「待处理」故不会重复发；此文件是第二道保险，防回写失败/记录被复位/过滤变动后每轮重复 @。
+NOTIFY_SENT_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "budan-notify-sent.json")
+# 结局B 救回硬失败即时 @ 的去重：{"recordId:code:stage": {"ts": ...}}（2026-09-15 第2层监控）
+RESCUE_ALERT_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "plan-rescue-alert.json")
 
 now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
 
@@ -178,6 +179,85 @@ def dws_notify(title, body, at_user=""):
         cmd.extend(["--at-user-ids", at_user])
     subprocess.run(cmd, capture_output=True, text=True)
 
+def load_rescue_alert():
+    try:
+        with open(RESCUE_ALERT_FILE) as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+def save_rescue_alert(state):
+    try:
+        with open(RESCUE_ALERT_FILE, "w") as f:
+            json.dump(state, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
+def send_rescue_failure_alerts(rec, failed_items):
+    """第2层：结局B 救回硬失败（取消计划单失败/拉回后重做失败）立即 @提交人+客服。
+    back_to_pending（计划单已取消但本轮未读到）不 @，下轮 5 分钟内可自愈，由第3层巡检事件覆盖。
+    去重键 recordId:code:stage，同一单同一阶段只 @ 一次。成功救回后清除该单对应标记。"""
+    hard = [x for x in failed_items if x.get("stage") in ("cancel_plan", "rework")]
+    if not hard:
+        return
+    state = load_rescue_alert()
+    rid = rec.get("recordId", "")
+    fresh = []
+    for x in hard:
+        key = "%s:%s:%s" % (rid, x.get("code", ""), x.get("stage", ""))
+        if key not in state:
+            fresh.append((key, x))
+    if not fresh:
+        return
+    sid = rec.get("submitterId", "") or ""
+    at_ids = []
+    if sid:
+        at_ids.append(sid)
+    for uid in get_cs_user_ids():
+        if uid not in at_ids:
+            at_ids.append(uid)
+    at_prefix = (" ".join("@" + x for x in at_ids) + "\n\n") if at_ids else ""
+    lines = [
+        "### 🚨 原货被放行，自动救回（结局B）执行失败，需人工立即处理",
+        "",
+        f"- **类型**: {rec.get('type','')}",
+        "- 系统已检测到出库计划单中原货（未换成运费链接2）并尝试：取消计划单→拉回待审核→重新换货审核；自动救回在以下环节失败：",
+    ]
+    for _, x in fresh:
+        stage_cn = "取消计划单" if x.get("stage") == "cancel_plan" else "拉回后重新换货审核"
+        goods = ",".join(x.get("goods", []) or [])
+        extra = f"，计划单原货: {goods}" if goods else ""
+        d3id = x.get("d3Id") or x.get("planRowId") or ""
+        lines.append(f"- ❌ {x.get('code','')}（{stage_cn}，D3/计划单 {d3id}{extra}）：{x.get('error','')}")
+    lines += [
+        "",
+        "请立即在 D3 手动取消计划单拉回、换成 FF000748 运费链接2 后审核，避免原货被仓库真发。",
+        "",
+        f"提醒时间: {now}",
+    ]
+    dws_notify("🚨 结局B自动救回失败需人工", at_prefix + "\n".join(lines), ",".join(at_ids))
+    for key, _ in fresh:
+        state[key] = {"ts": now}
+    try:
+        cutoff = datetime.datetime.now().timestamp() - 2 * 24 * 3600
+        state = {k: v for k, v in state.items()
+                 if datetime.datetime.strptime(v.get("ts", ""), "%Y-%m-%d %H:%M").timestamp() >= cutoff}
+    except Exception:
+        pass
+    save_rescue_alert(state)
+
+def clear_rescue_alert(rec, success_codes):
+    """记录全部成功办结时，清除该记录下结局B 失败 @ 标记（人工复位后再失败可重新提醒）。"""
+    if not success_codes:
+        return
+    state = load_rescue_alert()
+    rid = rec.get("recordId", "")
+    keys = [k for k in state if k.startswith(rid + ":")]
+    if keys:
+        for k in keys:
+            state.pop(k, None)
+        save_rescue_alert(state)
+
 def main():
     result_file = sys.argv[1]
     with open(result_file) as f:
@@ -226,6 +306,8 @@ def main():
             dws_update(rid, update_cells)
             # 办结成功：清除失败告警去重标记
             notify_sent.pop(rid, None)
+            # 结局B 曾失败 @ 的标记也清除（人工复位/救回最终成功后，再出事可重新提醒）
+            clear_rescue_alert(rec, [o["orderCode"] for o in orders])
             # 全部成功：清掉这些单号的临时失败重试计数
             try:
                 _rs = load_retry()
@@ -298,6 +380,12 @@ def main():
                     cells["oBXrNaL"] = f"自动重试中({n}/{MAX_TRANSIENT_RETRY})"
             save_retry(retry_state)
             dws_update(rid, cells)
+
+        # 第2层监控：结局B 救回硬失败（取消计划单失败/拉回后重做失败）立即 @提交人+客服（内部按 记录:单号:阶段 去重）
+        try:
+            send_rescue_failure_alerts(rec, rec.get("rescueFailures", []) or [])
+        except Exception as _e:
+            print(f"[WARN] 结局B失败告警异常 {rid}: {_e}")
 
         # 发群通知判定（与上面回写分类一致，重新算一遍用于通知）
         notfound = [o for o in failed_orders if o.get("notFound")]
@@ -386,14 +474,14 @@ def main():
         record_closed = bool(rec.get("allSuccess")) or record_becomes_failed
         if record_closed:
             stale_state.pop(rid, None)
-        elif (rec.get("type", "") == STALE_ALERTED_TYPE
+        elif (("补单" in rec.get("type", "") and "占单" not in rec.get("type", ""))
               and rec.get("unsyncedOver60") and rid not in stale_state):
             age = submit_age_min(rec.get("submitTime", ""))
             # 只 @ 仍未同步(notFound)的单号，已成功的不列入
             stuck = [o.get("orderCode", "") for o in notfound]
             stuck = [c for c in stuck if c]
             if stuck:
-                detail = f"{len(stuck)} 笔在 D3 待审核、出库计划单(通知成功)中均未找到"
+                detail = f"{len(stuck)} 笔在 D3 待审核、出库计划单(全部状态)中均未找到"
                 send_stale_alert(rec, age if age is not None else PLAN_ALERT_AGE_MIN, get_cs_user_ids(), stuck, detail)
                 stale_state[rid] = {"ts": now, "codes": stuck, "ageMin": age}
 

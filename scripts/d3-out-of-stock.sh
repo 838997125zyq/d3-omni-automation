@@ -12,15 +12,15 @@ BASE_URL=${BASE_URL:-"https://d3.diansan.com"}
 DRY_RUN=0
 LOAD_WAIT=${LOAD_WAIT:-600}
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+TRACKER="$SCRIPT_DIR/d3-shortage-tracker.py"
 # shellcheck disable=SC1091
 source "$SCRIPT_DIR/lib-config.sh"
-TRACKER="$SCRIPT_DIR/d3-shortage-tracker.py"
 
-NOTIFY_GROUP="$D3_NOTIFY_GROUP"
-ROBOT_CODE="$D3_ROBOT_CODE"
-DEFAULT_AT_USER="$D3_DEFAULT_AT_USER"
-STAFF_BASE_ID="$D3_ATABLE_BASE"
-STAFF_TABLE_ID="$D3_TABLE_STAFF"
+NOTIFY_GROUP="${D3_NOTIFY_GROUP:-REPLACE_WITH_YOUR_GROUP_CONVERSATION_ID}"
+ROBOT_CODE="${D3_ROBOT_CODE:-REPLACE_WITH_YOUR_ROBOT_CODE}"
+DEFAULT_AT_USER="${D3_DEFAULT_AT_USER:-}"
+STAFF_BASE_ID="${D3_ATABLE_BASE:-REPLACE_WITH_YOUR_BASE_ID}"
+STAFF_TABLE_ID="${D3_TABLE_STAFF:-REPLACE_WITH_TABLE_ID_STAFF}"
 STAFF_PLATFORM_FIELD="6O9aB0Z"
 STAFF_USER_FIELD="pbTluRY"
 
@@ -406,7 +406,7 @@ if notify_items:
     # 动态获取客服人员
     CS_USER_IDS=$(get_cs_user_ids)
     if [ -z "$CS_USER_IDS" ]; then
-      CS_USER_IDS="$DEFAULT_AT_USER"  # fallback 兜底用户
+      CS_USER_IDS="$DEFAULT_AT_USER"  # fallback 张一钦
     fi
     # 构建 @文本（每个 userId 单独 @）
     CS_AT_TEXT=$(echo "$CS_USER_IDS" | tr ',' '\n' | sed 's/^/@/' | tr '\n' ' ' | sed 's/ $//')

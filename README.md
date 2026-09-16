@@ -28,6 +28,7 @@
         │ OpenClaw cron（isolated 会话，delivery=none）       │
         │  d3-audit-policy.sh   每5分钟  改 D3 拦截规则         │
         │  d3-budan-process.sh 每5分钟  补单/占单换货审核       │
+        │  plan-rescue-watch.py 每10分钟 结局B救回只读巡检      │
         │  d3-out-of-stock-ego.sh 每小时 缺货检测/到货          │
         │  d3-coldchain-ego.sh 定时     冷链批量标异常          │
         └───────────────┬───────────────────────────────────┘
@@ -77,7 +78,7 @@ cd d3-omni-automation
 # 3) 编辑配置（首次务必看一遍）
 $EDITOR scripts/config.env      # D3 租户/账号/密码、机器人、群、多维表等
 
-# 4) 在 OpenClaw 创建 4 个定时任务（见下节）
+# 4) 在 OpenClaw 创建 5 个定时任务（见下节）
 ```
 
 `install.sh` 做的事：检查 `python3/node/dws/ego-browser` → 从模板生成 `scripts/config.env`（不覆盖已有）
@@ -95,6 +96,7 @@ $EDITOR scripts/config.env      # D3 租户/账号/密码、机器人、群、�
 | 任务名 | 调度 | 命令 |
 |---|---|---|
 | `d3-budan-poll` | 每 5 分钟（every 300000ms） | `bash <DIR>/scripts/d3-budan-process.sh` |
+| `d3-rescue-watch` | 每 10 分钟（every 600000ms） | `python3 <DIR>/scripts/plan-rescue-watch.py`（纯只读巡检） |
 | `d3-audit-policy` | 每 5 分钟 | `bash <DIR>/scripts/d3-audit-policy.sh` |
 | `d3-out-of-stock-hourly` | cron `20 * * * *`（每小时 20 分） | `bash <DIR>/scripts/d3-out-of-stock-ego.sh` |
 | `d3-coldchain-hourly` | cron `15 0-9,18-23 * * *` | `bash <DIR>/scripts/d3-coldchain-ego.sh` |
@@ -169,7 +171,8 @@ $EDITOR scripts/config.env      # D3 租户/账号/密码、机器人、群、�
 **Python（数据/回写/通知，标准库）**
 - `audit-listener.py`：群消息监听常驻进程；`audit-tracker.py`：拦截表 CRUD + 批次号 + 熔断；
   `audit-people.py`：SKU→提交/恢复人台账（用于 @）。
-- `budan-postprocess.py`：补单结果回写、分级重试、超时/失败只 @ 一次。
+- `budan-postprocess.py`：补单结果回写、分级重试、超时/失败只 @ 一次；结局B救回硬失败即时 @（plan-rescue-alert 去重）。
+- `plan-rescue-watch.py`：结局B（原货被放行→取消计划单→拉回重换）三层监控的只读巡检：聚合 plan-rescue-events.jsonl，失败必 @、成功前 5 次播报（观察期）后静默、进行中报进度、僵尸锁告警。
 - `d3-shortage-tracker.py`：缺货跟踪表 CRUD；`gen-shortage-notify.py`：缺货通知文案。
 - `notify_ledger.py`：机器人消息 processQueryKey 台账（供撤回）；`sku-parser.py`：SKU 文本解析。
 - `d3config.py`：统一配置加载（Python 侧）。
@@ -229,9 +232,10 @@ python3 scripts/d3config.py
 
 ## 八、不用 OpenClaw 也能跑（可选）
 
-OpenClaw 只承担"定时调度 isolated shell"。换成系统 `crontab`/launchd 定时执行那 4 个 `.sh` 即可，例如：
+OpenClaw 只承担"定时调度 isolated shell"。换成系统 `crontab`/launchd 定时执行那几个入口即可（4 个 `.sh` + 1 个只读巡检 `plan-rescue-watch.py`），例如：
 ```
 */5 * * * * /bin/bash /path/to/d3-omni-automation/scripts/d3-budan-process.sh >> /path/to/.state/budan.log 2>&1
+*/10 * * * * /usr/bin/python3 /path/to/d3-omni-automation/scripts/plan-rescue-watch.py >> /path/to/.state/rescue-watch.log 2>&1
 20 *  * * * /bin/bash /path/to/d3-omni-automation/scripts/d3-out-of-stock-ego.sh >> /path/to/.state/shortage.log 2>&1
 ```
 群消息监听器与 OpenClaw 无关，`install.sh` 用 launchd 装好即可常驻。

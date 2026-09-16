@@ -6,8 +6,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck disable=SC1091
 source "$SCRIPT_DIR/lib-config.sh"
-ATABLE_BASE="$D3_ATABLE_BASE"
-ATABLE_TABLE="$D3_TABLE_BUDAN"
+ATABLE_BASE="${D3_ATABLE_BASE:-REPLACE_WITH_YOUR_BASE_ID}"
+ATABLE_TABLE="${D3_TABLE_BUDAN:-REPLACE_WITH_TABLE_ID_BUDAN}"
 F_STATUS="VJQCRFk"
 
 # 确保 PATH 包含 dws（Gateway 进程可能没有）

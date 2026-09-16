@@ -20,11 +20,7 @@ CLI:
 """
 import sys, os, json, tempfile
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-try:
-    from d3config import PEOPLE_FILE
-except Exception:
-    PEOPLE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "audit-people.json")
+PEOPLE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "audit-people.json")
 
 
 def _load():
